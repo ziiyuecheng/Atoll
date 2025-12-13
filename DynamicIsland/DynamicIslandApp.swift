@@ -34,11 +34,7 @@ struct DynamicNotchApp: App {
             Button("Settings") {
                 SettingsWindowController.shared.showWindow()
             }
-            if false {
-                Button("Activate License") {
-                    openWindow(id: "activation")
-                }
-            }
+            .keyboardShortcut(KeyEquivalent(","), modifiers: .command)
             CheckForUpdatesView(updater: updaterController.updater)
             Divider()
             Button("Restart Atoll") {
@@ -62,12 +58,6 @@ struct DynamicNotchApp: App {
             }
             .keyboardShortcut(KeyEquivalent("Q"), modifiers: .command)
         }
-
-        Window("Activation", id: "activation") {
-            ActivationWindow()
-        }
-        .windowStyle(.hiddenTitleBar)
-        .windowResizability(.contentSize)
     }
 
     var commands: some Commands {
@@ -107,7 +97,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var onboardingWindowController: NSWindowController?
     private var cancellables = Set<AnyCancellable>()
     private var windowsHiddenForLock = false
-    
+
     // Debouncing mechanism for window size updates
     private var windowSizeUpdateWorkItem: DispatchWorkItem?
 //    let calendarManager = CalendarManager.shared
@@ -116,19 +106,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 //    private var previousScreens: [NSScreen]?
 //    private var onboardingWindowController: NSWindowController?
 //    private var cancellables = Set<AnyCancellable>()
-//    
+//
 //    // Debouncing mechanism for window size updates
 //    private var windowSizeUpdateWorkItem: DispatchWorkItem?
-    
+
     private func debouncedUpdateWindowSize() {
         // Cancel any existing work item
         windowSizeUpdateWorkItem?.cancel()
-        
+
         // Create new work item with delay
         let workItem = DispatchWorkItem { [weak self] in
             self?.updateWindowSizeIfNeeded()
         }
-        
+
         // Store reference and schedule
         windowSizeUpdateWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: workItem)
@@ -137,13 +127,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         return false
     }
-    
+
     func applicationWillTerminate(_ notification: Notification) {
         // Cancel any pending window size updates
         windowSizeUpdateWorkItem?.cancel()
         NotificationCenter.default.removeObserver(self)
     }
-    
+
     @objc func onScreenLocked(_: Notification) {
         print("Screen locked")
         hideWindowsForLock()
@@ -187,7 +177,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             window.alphaValue = 1
         }
     }
-    
+
     private func cleanupWindows(shouldInvert: Bool = false) {
         if shouldInvert ? !Defaults[.showOnAllDisplays] : Defaults[.showOnAllDisplays] {
             for window in windows.values {
@@ -208,7 +198,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     {
         // Use the current required size instead of always using openNotchSize
         let requiredSize = calculateRequiredNotchSize()
-        
+
         let window = DynamicIslandWindow(
             contentRect: NSRect(
                 x: 0, y: 0, width: requiredSize.width, height: requiredSize.height),
@@ -216,14 +206,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        
+
         window.contentView = NSHostingView(
             rootView: ContentView()
                 .environmentObject(viewModel)
                 .environmentObject(webcamManager)
                 //.moveToSky()
         )
-        
+
         window.orderFrontRegardless()
         NotchSpaceManager.shared.notchSpace.windows.insert(window)
         //SkyLightOperator.shared.delegateWindow(window)
@@ -235,40 +225,90 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if changeAlpha {
             window.alphaValue = 0
         }
-        
-        // Use the same centering logic as updateWindowSizeIfNeeded()
-        let screenFrame = screen.frame
-        let centerX = screenFrame.origin.x + (screenFrame.width / 2)
-        let newX = centerX - (window.frame.width / 2)
-        let newY = screenFrame.origin.y + screenFrame.height - window.frame.height
-        
-        window.setFrame(NSRect(
-            x: newX,
-            y: newY,
-            width: window.frame.width,
-            height: window.frame.height
-        ), display: false)
-        
+
+        // Use the current required size for correct placement
+        let requiredSize = calculateRequiredNotchSize()
+        let newFrame = targetRect(for: screen, size: requiredSize)
+
+        // Set frame synchronously to avoid double animations when a resize is about to occur
+        window.setFrame(newFrame, display: false)
+
         if changeAlpha {
             window.alphaValue = 1
         }
     }
-    
-    private func updateWindowSizeIfNeeded() {
+
+    private func updateWindowSizeIfNeeded(forView view: NotchViews? = nil) {
         // Calculate required size based on current state
-        let requiredSize = calculateRequiredNotchSize()
-        let animateResize = shouldAnimateResize(for: requiredSize)
-        resizeWindows(to: requiredSize, animated: animateResize, force: false)
+        let requiredSize = calculateRequiredNotchSize(forView: view)
+        print("📏 updateWindowSizeIfNeeded called - requiredSize: \(requiredSize), currentView: \(view ?? coordinator.currentView)")
+        print("📏 showOnAllDisplays: \(Defaults[.showOnAllDisplays])")
+
+        if Defaults[.showOnAllDisplays] {
+            // Update all windows if size has changed (multi-display mode)
+            for (screen, window) in windows {
+                print("📏 Multi-display: current window size: \(window.frame.size), required: \(requiredSize)")
+                if window.frame.size != requiredSize {
+                    let newFrame = targetRect(for: screen, size: requiredSize)
+                    guard window.frame != newFrame else {
+                        print("📏 Multi-display: Frame unchanged, skipping animation")
+                        continue
+                    }
+
+                    print("📏 Multi-display: Animating from \(window.frame) to \(newFrame)")
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = 0.4
+                        context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                        context.allowsImplicitAnimation = true
+                        window.animator().setFrame(newFrame, display: true)
+                    }
+                }
+            }
+        } else {
+            // Update single window if size has changed (single display mode)
+            if window == nil {
+                print("⚠️ Single-display: window is NIL!")
+                return
+            }
+
+            if let window = window {
+                print("📏 Single-display: current window size: \(window.frame.size), required: \(requiredSize)")
+                print("📏 Single-display: sizes equal? \(window.frame.size == requiredSize)")
+            }
+            if let window = window, window.frame.size != requiredSize {
+                // Find the screen this window is on
+                let currentScreen = NSScreen.screens.first { screen in
+                    screen.frame.intersects(window.frame)
+                } ?? NSScreen.main ?? NSScreen.screens.first!
+
+                let newFrame = targetRect(for: currentScreen, size: requiredSize)
+                guard window.frame != newFrame else {
+                    print("📏 Single-display: Frame unchanged, skipping animation")
+                    return
+                }
+
+                print("📏 Single-display: Animating from \(window.frame) to \(newFrame)")
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.4
+                    context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    context.allowsImplicitAnimation = true
+                    window.animator().setFrame(newFrame, display: true)
+                }
+            }
+        }
     }
-    
-    private func calculateRequiredNotchSize() -> CGSize {
+
+    private func calculateRequiredNotchSize(forView view: NotchViews? = nil) -> CGSize {
+        let currentView = view ?? coordinator.currentView
+        print("🔍 calculateRequiredNotchSize - currentView: \(currentView), enableScreenAssistant: \(Defaults[.enableScreenAssistant])")
+
         // Check if inline sneak peek is showing and notch is closed
-        let isInlineSneakPeekActive = vm.notchState == .closed && 
-                                      coordinator.expandingView.show && 
-                                      (coordinator.expandingView.type == .music || coordinator.expandingView.type == .timer) && 
-                                      Defaults[.enableSneakPeek] && 
+        let isInlineSneakPeekActive = vm.notchState == .closed &&
+                                      coordinator.expandingView.show &&
+                                      (coordinator.expandingView.type == .music || coordinator.expandingView.type == .timer) &&
+                                      Defaults[.enableSneakPeek] &&
                                       Defaults[.sneakPeekStyles] == .inline
-        
+
         // If inline sneak peek is active, use a wider width to accommodate the expanded content
         if isInlineSneakPeekActive {
             // Calculate required width for inline sneak peek:
@@ -276,82 +316,75 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let inlineSneakPeekWidth: CGFloat = 450
             return CGSize(width: inlineSneakPeekWidth, height: vm.effectiveClosedNotchHeight)
         }
-        
-        // Use minimalistic or normal size based on settings, then adjust for stats layout
+
+        // Use minimalistic or normal size based on settings
         let baseSize = Defaults[.enableMinimalisticUI] ? minimalisticOpenNotchSize : openNotchSize
-        let adjustedContentSize = statsAdjustedNotchSize(
-            from: baseSize,
-            isStatsTabActive: coordinator.currentView == .stats,
-            secondRowProgress: coordinator.statsSecondRowExpansion
-        )
-        return addShadowPadding(
-            to: adjustedContentSize,
-            isMinimalistic: Defaults[.enableMinimalisticUI]
-        )
-    }
 
-    func ensureWindowSize(_ size: CGSize, animated: Bool, force: Bool = false) {
-        resizeWindows(to: size, animated: animated, force: force)
-    }
+        // required height - base by default
+        var requiredHeight: CGFloat = baseSize.height
 
-    private func resizeWindows(to size: CGSize, animated: Bool, force: Bool) {
-        guard size.width > 0, size.height > 0 else { return }
+        // Only apply dynamic sizing when on stats tab and stats are enabled - same for assistant
+        guard currentView == .stats && Defaults[.enableStatsFeature]
+                || currentView == .assistant && Defaults[.enableScreenAssistant] else {
+            print("🔍 Guard failed - returning baseSize: \(baseSize)")
+            return baseSize
+        }
 
-        if Defaults[.showOnAllDisplays] {
-            for (screen, window) in windows {
-                if force || window.frame.size != size {
-                    resizeWindow(window, on: screen, to: size, animated: animated)
-                }
-            }
-        } else if let window {
-            let screen = window.screen ?? NSScreen.screens.first { $0.frame.intersects(window.frame) } ?? NSScreen.main ?? NSScreen.screens.first
-            guard let screen else { return }
-            if force || window.frame.size != size {
-                resizeWindow(window, on: screen, to: size, animated: animated)
+        print("🔍 Guard passed - will calculate dynamic size")
+
+        // for stats
+        if currentView == .stats {
+            let enabledGraphsCount = [
+                Defaults[.showCpuGraph],
+                Defaults[.showMemoryGraph],
+                Defaults[.showGpuGraph],
+                Defaults[.showNetworkGraph],
+                Defaults[.showDiskGraph]
+            ].filter { $0 }.count
+
+            // Calculate height based on layout: 1-3 graphs = single row, 4+ graphs = two rows
+            requiredHeight = baseSize.height
+
+            if enabledGraphsCount >= 4 {
+                // Two rows needed - add height for second row plus spacing
+                let extraHeight: CGFloat = 120 + 12 // Graph height + spacing
+                requiredHeight = baseSize.height + extraHeight
             }
         }
+
+        // for assistant
+        if currentView == .assistant {
+            requiredHeight = baseSize.height + 600
+            print("🔍 Assistant view - setting height to: \(requiredHeight)")
+        }
+
+        // Width stays constant - no horizontal expansion
+        let finalSize = CGSize(width: baseSize.width, height: requiredHeight)
+        print("🔍 Returning final size: \(finalSize)")
+        return finalSize
     }
 
-    private func resizeWindow(_ window: NSWindow, on screen: NSScreen, to size: CGSize, animated: Bool) {
+    private func targetRect(for screen: NSScreen, size: CGSize) -> NSRect {
         let screenFrame = screen.frame
-        let centerX = screenFrame.midX
+        let centerX = screenFrame.origin.x + (screenFrame.width / 2)
         let newX = centerX - (size.width / 2)
         let newY = screenFrame.origin.y + screenFrame.height - size.height
-        let targetFrame = NSRect(x: newX, y: newY, width: size.width, height: size.height)
-
-        if animated {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.25
-                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                context.allowsImplicitAnimation = true
-                window.animator().setFrame(targetFrame, display: true)
-            }
-        } else {
-            window.setFrame(targetFrame, display: true)
-        }
+        return NSRect(x: newX, y: newY, width: size.width, height: size.height)
     }
 
-    private func shouldAnimateResize(for newSize: CGSize) -> Bool {
-        if Defaults[.enableMinimalisticUI] && !ReminderLiveActivityManager.shared.activeWindowReminders.isEmpty {
-            return false
-        }
-        return true
-    }
-    
     func applicationDidFinishLaunching(_ notification: Notification) {
         LockScreenLiveActivityWindowManager.shared.configure(viewModel: vm)
         LockScreenManager.shared.configure(viewModel: vm)
-        
+
         // Migrate legacy progress bar settings
         Defaults.Keys.migrateProgressBarStyle()
-        Defaults.Keys.migrateMusicAuxControls()
-        
+
         // Initialize idle animations (load bundled + built-in face)
         idleAnimationManager.initializeDefaultAnimations()
-        
+
         // Setup SystemHUD Manager
         SystemHUDManager.shared.setup(coordinator: coordinator)
-        
+
         // Setup ScreenRecording Manager
         if Defaults[.enableScreenRecordingDetection] {
             ScreenRecordingManager.shared.startMonitoring()
@@ -364,62 +397,43 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Setup Privacy Indicator Manager (camera and microphone monitoring)
         PrivacyIndicatorManager.shared.startMonitoring()
-        
-        // Observe tab changes - use debounced updates
+
+        // Observe tab changes - use immediate updates to sync with ContentView animation
         coordinator.$currentView.sink { [weak self] newView in
-            self?.debouncedUpdateWindowSize()
+            print("👀 currentView changed to: \(newView)")
+            self?.updateWindowSizeIfNeeded(forView: newView)
         }.store(in: &cancellables)
-        
+
         // Observe stats settings changes - use debounced updates
         Defaults.publisher(.enableStatsFeature, options: []).sink { [weak self] _ in
             self?.debouncedUpdateWindowSize()
         }.store(in: &cancellables)
-        
+
+        // Observe assistant settings changes - use debounced updates
+        Defaults.publisher(.enableScreenAssistant, options: []).sink { [weak self] _ in
+            self?.debouncedUpdateWindowSize()
+        }.store(in: &cancellables)
+
         Defaults.publisher(.showCpuGraph, options: []).sink { [weak self] _ in
             self?.debouncedUpdateWindowSize()
         }.store(in: &cancellables)
-        
+
         Defaults.publisher(.showMemoryGraph, options: []).sink { [weak self] _ in
             self?.debouncedUpdateWindowSize()
         }.store(in: &cancellables)
-        
+
         Defaults.publisher(.showGpuGraph, options: []).sink { [weak self] _ in
             self?.debouncedUpdateWindowSize()
         }.store(in: &cancellables)
-        
+
         Defaults.publisher(.showNetworkGraph, options: []).sink { [weak self] _ in
             self?.debouncedUpdateWindowSize()
         }.store(in: &cancellables)
-        
+
         Defaults.publisher(.showDiskGraph, options: []).sink { [weak self] _ in
             self?.debouncedUpdateWindowSize()
         }.store(in: &cancellables)
 
-        Defaults.publisher(.openNotchWidth, options: []).sink { [weak self] _ in
-            self?.debouncedUpdateWindowSize()
-        }.store(in: &cancellables)
-
-        MemoryUsageMonitor.shared.startMonitoring()
-
-        ReminderLiveActivityManager.shared.$activeWindowReminders
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.debouncedUpdateWindowSize()
-            }
-            .store(in: &cancellables)
-
-        TimerManager.shared.$activeSource
-            .combineLatest(TimerManager.shared.$isTimerActive)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.debouncedUpdateWindowSize()
-            }
-            .store(in: &cancellables)
-
-        Defaults.publisher(.enableShortcuts, options: []).sink { change in
-            KeyboardShortcuts.isEnabled = change.newValue
-        }.store(in: &cancellables)
-        
         // Observe minimalistic UI setting changes - trigger window resize
         Defaults.publisher(.enableMinimalisticUI, options: []).sink { [weak self] change in
             // Force sneak peek to standard mode when minimalistic UI is enabled
@@ -429,23 +443,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Update window size IMMEDIATELY (no debouncing) to prevent position shift
             self?.updateWindowSizeIfNeeded()
         }.store(in: &cancellables)
-        
+
         // Observe screen recording settings changes
         Defaults.publisher(.enableScreenRecordingDetection, options: []).sink { _ in
             if Defaults[.enableScreenRecordingDetection] {
                 ScreenRecordingManager.shared.startMonitoring()
             } else {
                 ScreenRecordingManager.shared.stopMonitoring()
-            }
-        }.store(in: &cancellables)
-        
-        Defaults.publisher(.enableDoNotDisturbDetection, options: []).sink { [weak self] _ in
-            guard let self else { return }
-
-            if Defaults[.enableDoNotDisturbDetection] {
-                self.dndManager.startMonitoring()
-            } else {
-                self.dndManager.stopMonitoring()
             }
         }.store(in: &cancellables)
 
@@ -550,17 +554,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        _ = KeyboardShortcuts.onKeyDown(for: .startDemoTimer) {
+        KeyboardShortcuts.onKeyDown(for: .startDemoTimer) { [weak self] in
+            guard let self = self else { return }
+
+            // Only execute if shortcuts are enabled
             guard Defaults[.enableShortcuts] else { return }
+
+            // Only start timer if the timer feature is enabled
             guard Defaults[.enableTimerFeature] else { return }
+
+            // Start a 5-minute demo timer
             TimerManager.shared.startDemoTimer(duration: 300)
         }
 
-        _ = KeyboardShortcuts.onKeyDown(for: .clipboardHistoryPanel) { [weak self] in
+        KeyboardShortcuts.onKeyDown(for: .clipboardHistoryPanel) { [weak self] in
             guard let self = self else { return }
+
+            // Only execute if shortcuts are enabled
             guard Defaults[.enableShortcuts] else { return }
+
+            // Only open clipboard if the feature is enabled
             guard Defaults[.enableClipboardManager] else { return }
 
+            // Start clipboard monitoring if not already running
             if !ClipboardManager.shared.isMonitoring {
                 ClipboardManager.shared.startMonitoring()
             }
@@ -606,7 +622,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        KeyboardShortcuts.isEnabled = Defaults[.enableShortcuts]
+        KeyboardShortcuts.onKeyDown(for: .statsPanel) { [weak self] in
+            guard let self = self else { return }
+
+            // Only execute if shortcuts are enabled
+            guard Defaults[.enableShortcuts] else { return }
+
+            // Only open stats panel if both stats feature and panel are enabled
+            guard Defaults[.enableStatsFeature] && Defaults[.showStatsPanel] else { return }
+
+            // Start stats monitoring if not already running
+            if !StatsManager.shared.isMonitoring {
+                StatsManager.shared.startMonitoring()
+            }
+
+            // Toggle stats panel
+            StatsPanelManager.shared.toggleStatsPanel()
+        }
 
         if !Defaults[.showOnAllDisplays] {
             let viewModel = self.vm
@@ -617,14 +649,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             adjustWindowPosition(changeAlpha: true)
         }
-        
+
         if coordinator.firstLaunch {
             DispatchQueue.main.async {
                 self.showOnboardingWindow()
             }
             playWelcomeSound()
         }
-        
+
         previousScreens = NSScreen.screens
 
         if Defaults[.enableLockScreenWeatherWidget] {
@@ -642,12 +674,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Ensure the reminder widget mirrors live activity snapshots as soon as they exist.
         _ = LockScreenReminderWidgetManager.shared
     }
-    
+
     func playWelcomeSound() {
         let audioPlayer = AudioPlayer()
         audioPlayer.play(fileName: "dynamic", fileExtension: "m4a")
     }
-    
+
     func deviceHasNotch() -> Bool {
         if #available(macOS 12.0, *) {
             for screen in NSScreen.screens {
@@ -658,7 +690,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return false
     }
-    
+
     @objc func screenConfigurationDidChange() {
         let currentScreens = NSScreen.screens
 
@@ -669,7 +701,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             || Set(currentScreens.map { $0.frame }) != Set(previousScreens?.map { $0.frame } ?? [])
 
         previousScreens = currentScreens
-        
+
         if screensChanged {
             DispatchQueue.main.async { [weak self] in
                 self?.cleanupWindows()
@@ -677,11 +709,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
     }
-    
+
     @objc func adjustWindowPosition(changeAlpha: Bool = false) {
         if Defaults[.showOnAllDisplays] {
             let currentScreens = Set(NSScreen.screens)
-            
+
             for screen in windows.keys where !currentScreens.contains(screen) {
                 if let window = windows[screen] {
                     window.close()
@@ -690,19 +722,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     viewModels.removeValue(forKey: screen)
                 }
             }
-            
+
             for screen in currentScreens {
                 if windows[screen] == nil {
                     let viewModel = DynamicIslandViewModel(screen: screen.localizedName)
                     let window = createDynamicIslandWindow(for: screen, with: viewModel)
-                    
+
                     windows[screen] = window
                     viewModels[screen] = viewModel
                 }
-                
+
                 if let window = windows[screen], let viewModel = viewModels[screen] {
                     positionWindow(window, on: screen, changeAlpha: changeAlpha)
-                    
+
                     if viewModel.notchState == .closed {
                         viewModel.close()
                     }
@@ -725,24 +757,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 return
             }
-            
+
             vm.screen = selectedScreen.localizedName
             vm.notchSize = getClosedNotchSize(screen: selectedScreen.localizedName)
-            
+
             if window == nil {
                 window = createDynamicIslandWindow(for: selectedScreen, with: vm)
             }
-            
+
             if let window = window {
                 positionWindow(window, on: selectedScreen, changeAlpha: changeAlpha)
-                
+
                 if vm.notchState == .closed {
                     vm.close()
                 }
             }
         }
     }
-    
+
     @objc func togglePopover(_ sender: Any?) {
         if window?.isVisible == true {
             window?.orderOut(nil)
@@ -750,17 +782,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             window?.orderFrontRegardless()
         }
     }
-    
+
     @objc func showMenu() {
         statusItem?.menu?.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
-    
+
     @objc func quitAction() {
         NSApplication.shared.terminate(nil)
     }
 
-    
-    
+
+
     private func showOnboardingWindow() {
         if onboardingWindowController == nil {
             let window = NSWindow(

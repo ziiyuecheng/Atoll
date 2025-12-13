@@ -22,17 +22,16 @@ struct TabSelectionView: View {
     @Default(.enableColorPickerFeature) var enableColorPickerFeature
     @Default(.timerDisplayMode) var timerDisplayMode
     @Namespace var animation
-    
+
     private var tabs: [TabModel] {
         var tabsArray: [TabModel] = []
-        
+
         tabsArray.append(TabModel(label: "Home", icon: "house.fill", view: .home))
 
-        if Defaults[.dynamicShelf] {
-            tabsArray.append(TabModel(label: "Shelf", icon: "tray.fill", view: .shelf))
-        }
-        
-        if enableTimerFeature && timerDisplayMode == .tab {
+        tabsArray.append(TabModel(label: "Shelf", icon: "tray.fill", view: .shelf))
+
+        // Timer tab only shown when timer feature is enabled
+        if Defaults[.enableTimerFeature] {
             tabsArray.append(TabModel(label: "Timer", icon: "timer", view: .timer))
         }
 
@@ -40,7 +39,12 @@ struct TabSelectionView: View {
         if Defaults[.enableStatsFeature] {
             tabsArray.append(TabModel(label: "Stats", icon: "chart.xyaxis.line", view: .stats))
         }
-        
+
+        // Assistant tab only shown when assistant feature is enabled
+        if Defaults[.enableScreenAssistant] {
+            tabsArray.append(TabModel(label: "Assistant", icon: "brain.head.profile", view: .assistant))
+        }
+
         return tabsArray
     }
     var body: some View {

@@ -28,39 +28,51 @@ struct ContentView: View {
     @ObservedObject var privacyManager = PrivacyIndicatorManager.shared
     @ObservedObject var doNotDisturbManager = DoNotDisturbManager.shared
     @ObservedObject var lockScreenManager = LockScreenManager.shared
-    @State private var downloadManager = DownloadManager.shared
-    
+
     @Default(.enableStatsFeature) var enableStatsFeature
     @Default(.showCpuGraph) var showCpuGraph
     @Default(.showMemoryGraph) var showMemoryGraph
     @Default(.showGpuGraph) var showGpuGraph
     @Default(.showNetworkGraph) var showNetworkGraph
     @Default(.showDiskGraph) var showDiskGraph
-    @Default(.enableReminderLiveActivity) var enableReminderLiveActivity
-    @Default(.enableTimerFeature) var enableTimerFeature
-    @Default(.timerDisplayMode) var timerDisplayMode
-    
+
     // Dynamic sizing based on view type and graph count with smooth transitions
     var dynamicNotchSize: CGSize {
-        var baseSize = Defaults[.enableMinimalisticUI] ? minimalisticOpenNotchSize : openNotchSize
-        
-        guard coordinator.currentView == .stats else {
-            return baseSize
+        let baseSize = Defaults[.enableMinimalisticUI] ? minimalisticOpenNotchSize : openNotchSize
+
+        // Handle stats view
+        if coordinator.currentView == .stats {
+            let rows = statsRowCount()
+            if rows <= 1 {
+                return baseSize
+            }
+
+            let additionalRows = max(rows - 1, 0)
+            let extraHeight = CGFloat(additionalRows) * statsAdditionalRowHeight
+            return CGSize(width: baseSize.width, height: baseSize.height + extraHeight)
         }
-        
-        let rows = statsRowCount()
-        if rows <= 1 {
-            return baseSize
+
+        // Handle assistant view
+        if coordinator.currentView == .assistant && Defaults[.enableScreenAssistant] {
+            return CGSize(width: baseSize.width, height: baseSize.height + 600)
         }
-        
-        let additionalRows = max(rows - 1, 0)
-        let extraHeight = CGFloat(additionalRows) * statsAdditionalRowHeight
-        return CGSize(width: baseSize.width, height: baseSize.height + extraHeight)
+
+        return baseSize
     }
-    
+
 
     @State private var hoverTask: Task<Void, Never>?
     @State private var isHovering: Bool = false
+    @State private var hoverWorkItem: DispatchWorkItem?  // Used by handleSimpleHover for stats closing logic
+    @State private var debounceWorkItem: DispatchWorkItem?  // Used by handleSimpleHover
+
+    @State private var isHoverStateChanging: Bool = false
+    @State private var isStatsTransitioning: Bool = false
+    @State private var isSwitchingToStats: Bool = false
+    @State private var isViewTransitioning: Bool = false
+    @State private var statsTransitionWorkItem: DispatchWorkItem?
+    @State private var viewTransitionWorkItem: DispatchWorkItem?
+    @State private var sizeChangeWorkItem: DispatchWorkItem?
     @State private var lastHapticTime: Date = Date()
 
     @State private var gestureProgress: CGFloat = .zero
@@ -83,44 +95,10 @@ struct ContentView: View {
     @Default(.useModernCloseAnimation) var useModernCloseAnimation
     @Default(.enableMinimalisticUI) var enableMinimalisticUI
 
-    private static let musicControlLogFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss.SSS"
-        return formatter
-    }()
-
-    private func logMusicControlEvent(_ message: String) {
-#if DEBUG
-        let timestamp = Self.musicControlLogFormatter.string(from: Date())
-        print("[MusicControl] \(timestamp): \(message)")
-#endif
-    }
-
-    private func runAfter(_ delay: TimeInterval, _ action: @escaping @Sendable @MainActor () -> Void) {
-        guard delay >= 0 else { return }
-        Task { @MainActor in
-            let nanoseconds = UInt64(delay * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: nanoseconds)
-            action()
-        }
-    }
-
-    private func requestMusicControlWindowSyncIfHidden(forceRefresh: Bool = false, delay: TimeInterval = 0) {
-        guard !isMusicControlWindowVisible else { return }
-        enqueueMusicControlWindowSync(forceRefresh: forceRefresh, delay: delay)
-    }
-    private var dynamicNotchResizeAnimation: Animation? {
-        if enableMinimalisticUI && reminderManager.activeWindowReminders.isEmpty == false {
-            return nil
-        }
-        return .easeInOut(duration: 0.4)
-    }
-    
+    private let extendedHoverPadding: CGFloat = 30
     private let zeroHeightHoverPadding: CGFloat = 10
     private let statsAdditionalRowHeight: CGFloat = 110
-    private let musicControlPauseGrace: TimeInterval = 5
-    private let musicControlResumeDelay: TimeInterval = 0.24
-    
+
     // Use minimalistic corner radius ONLY when opened, keep normal when closed
     private var activeCornerRadiusInsets: (opened: (top: CGFloat, bottom: CGFloat), closed: (top: CGFloat, bottom: CGFloat)) {
         if enableMinimalisticUI {
@@ -238,7 +216,7 @@ struct ContentView: View {
                             currentView: currentViewString
                         )
                     }
-                    
+
                     // Reset hover state when notch state changes
                     if newState == .closed && isHovering {
                         withAnimation {
@@ -286,6 +264,84 @@ struct ContentView: View {
                             currentView: currentViewString
                         )
                     }
+
+                    // Cancel any pending close actions and ALL existing transition timers during view transitions
+                    hoverWorkItem?.cancel()
+                    statsTransitionWorkItem?.cancel()
+                    viewTransitionWorkItem?.cancel()
+                    sizeChangeWorkItem?.cancel()
+
+                    // Reset all transition flags immediately to prevent conflicts
+                    isStatsTransitioning = false
+                    isSwitchingToStats = false
+                    isViewTransitioning = false
+
+                    // Check if this transition will cause a size change
+                    let baseOpenSize = Defaults[.enableMinimalisticUI] ? minimalisticOpenNotchSize : openNotchSize
+                    let expandedHeight = baseOpenSize.height + statsAdditionalRowHeight
+                    let oldSize = oldValue == .stats && statsTabHasExpandedHeight() ?
+                        CGSize(width: baseOpenSize.width, height: expandedHeight) : baseOpenSize
+                    let newSize = newValue == .stats && statsTabHasExpandedHeight() ?
+                        CGSize(width: baseOpenSize.width, height: expandedHeight) : baseOpenSize
+                    let sizeWillChange = oldSize != newSize
+
+                    // Set flags for transition tracking
+                    isSwitchingToStats = (oldValue != .stats && newValue == .stats)
+
+                    // Set view transition flag if size will change with proper cleanup
+                    if sizeWillChange {
+                        isViewTransitioning = true
+                        // Clear after animation duration + generous buffer
+                        let workItem = DispatchWorkItem {
+                            isViewTransitioning = false
+                        }
+                        viewTransitionWorkItem = workItem
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: workItem)
+                    }
+
+                    // Provide protection when switching to stats tab with proper cleanup
+                    if newValue == .stats {
+                        isStatsTransitioning = true
+
+                        // Much longer delay if stats tab has expanded height (4+ graphs)
+                        let hasExpandedHeight = statsTabHasExpandedHeight()
+                        let protectionDelay: Double = hasExpandedHeight ? 4.0 : 2.0 // Much longer delays
+
+                        let workItem = DispatchWorkItem {
+                            isStatsTransitioning = false
+                            isSwitchingToStats = false
+                        }
+                        statsTransitionWorkItem = workItem
+                        DispatchQueue.main.asyncAfter(deadline: .now() + protectionDelay, execute: workItem)
+                    }
+
+                    // Also provide brief protection when switching FROM stats to prevent premature closure
+                    if oldValue == .stats && newValue != .stats {
+                        isStatsTransitioning = true
+                        let workItem = DispatchWorkItem {
+                            isStatsTransitioning = false
+                        }
+                        statsTransitionWorkItem = workItem
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: workItem)
+                    }
+                }
+                .onChange(of: [showCpuGraph, showMemoryGraph, showGpuGraph, showNetworkGraph, showDiskGraph]) { _, _ in
+                    // Protect during graph count changes that might affect size
+                    if coordinator.currentView == .stats {
+                        // Cancel existing transition timers to prevent conflicts
+                        viewTransitionWorkItem?.cancel()
+                        statsTransitionWorkItem?.cancel()
+
+                        isViewTransitioning = true
+                        isStatsTransitioning = true
+                        // Clear after animation duration + generous buffer
+                        let workItem = DispatchWorkItem {
+                            isViewTransitioning = false
+                            isStatsTransitioning = false
+                        }
+                        viewTransitionWorkItem = workItem
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: workItem)
+                    }
                 }
                 .sensoryFeedback(.alignment, trigger: haptics)
                 .contextMenu {
@@ -313,10 +369,17 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.4), value: coordinator.currentView)
         .environmentObject(privacyManager)
         .onChange(of: dynamicNotchSize) { oldSize, newSize in
-            guard oldSize != newSize else { return }
-            let delay: TimeInterval = dynamicNotchResizeAnimation == nil ? 0.25 : 1.0
-            runAfter(delay) {
-                vm.shouldRecheckHover.toggle()
+            // Protect against hover interference during frame size changes
+            if oldSize != newSize {
+                // Cancel existing size change timer to prevent conflicts
+                sizeChangeWorkItem?.cancel()
+
+                isViewTransitioning = true
+                let workItem = DispatchWorkItem {
+                    isViewTransitioning = false
+                }
+                sizeChangeWorkItem = workItem
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: workItem) // Frame animation + buffer
             }
         }
         .background(dragDetector)
@@ -487,7 +550,7 @@ struct ContentView: View {
                        } else {
                            Rectangle().fill(.clear).frame(width: vm.closedNotchSize.width - 20, height: vm.effectiveClosedNotchHeight)
                        }
-                      
+
                       if coordinator.sneakPeek.show {
                           if (coordinator.sneakPeek.type != .music) && (coordinator.sneakPeek.type != .battery) && (coordinator.sneakPeek.type != .timer) && !Defaults[.inlineHUD] && (coordinator.sneakPeek.type != .volume || vm.notchState == .closed) {
                               SystemEventIndicatorModifier(eventType: $coordinator.sneakPeek.type, value: $coordinator.sneakPeek.value, icon: $coordinator.sneakPeek.icon, sendEventBack: { _ in
@@ -550,7 +613,7 @@ struct ContentView: View {
                       .fixedSize()
               }
               .zIndex(2)
-              
+
               ZStack {
                   if vm.notchState == .open {
                       Group {
@@ -565,6 +628,8 @@ struct ContentView: View {
                                   NotchStatsView()
                               case .colorPicker:
                                   NotchColorPickerView()
+                              case .assistant:
+                                  NotchAssistantView()
                           }
                       }
                       .transition(.asymmetric(
@@ -691,7 +756,7 @@ struct ContentView: View {
                     }
                 )
                 .frame(width: (coordinator.expandingView.show && (coordinator.expandingView.type == .music || coordinator.expandingView.type == .timer) && Defaults[.enableSneakPeek] && Defaults[.sneakPeekStyles] == .inline) ? 380 : vm.closedNotchSize.width + (isHovering ? 8 : 0))
-            
+
 
             HStack {
                 if useMusicVisualizer {
@@ -715,7 +780,7 @@ struct ContentView: View {
         }
         .frame(height: vm.effectiveClosedNotchHeight + (isHovering ? 8 : 0), alignment: .center)
     }
-    
+
     @ViewBuilder
     var dragDetector: some View {
         if lockScreenManager.isLocked {
@@ -746,14 +811,19 @@ struct ContentView: View {
     }
 
     // MARK: - Private Methods
-    private func openNotch() {
+    private func doOpen() {
+        // Switch to timer tab if timer is active
+        if timerManager.isTimerActive {
+            coordinator.currentView = .timer
+        }
+
         withAnimation(.bouncy.speed(1.2)) {
             vm.open()
         }
     }
 
     // MARK: - Hover Management
-    
+
     /// Handle hover state changes with debouncing
     private func handleHover(_ hovering: Bool) {
         hoverTask?.cancel()
@@ -767,11 +837,9 @@ struct ContentView: View {
                 triggerHapticIfAllowed()
             }
 
-            let shouldFocusTimerTab = enableTimerFeature && timerDisplayMode == .tab && timerManager.isTimerActive
-
             guard vm.notchState == .closed,
-                !coordinator.sneakPeek.show,
-                (Defaults[.openNotchOnHover] || shouldFocusTimerTab) else { return }
+                  !coordinator.sneakPeek.show,
+                  Defaults[.openNotchOnHover] else { return }
 
             hoverTask = Task {
                 try? await Task.sleep(for: .seconds(Defaults[.minimumHoverDuration]))
@@ -782,12 +850,7 @@ struct ContentView: View {
                           self.isHovering,
                           !self.coordinator.sneakPeek.show else { return }
 
-                    if shouldFocusTimerTab {
-                        withAnimation(.smooth) {
-                            self.coordinator.currentView = .timer
-                        }
-                    }
-                    self.openNotch()
+                    self.doOpen()
                 }
             }
         } else {
@@ -800,25 +863,82 @@ struct ContentView: View {
                         self.isHovering = false
                     }
 
-                    if self.vm.notchState == .open && !self.hasAnyActivePopovers() {
+                    if self.vm.notchState == .open && !self.hasAnyActivePopovers() && self.coordinator.currentView != .assistant {
                         self.vm.close()
                     }
                 }
             }
         }
     }
-    
+
+    // Simple hover handler for non-openNotchOnHover mode
+    private func handleSimpleHover(_ hovering: Bool) {
+        // Cancel any existing work items first
+        hoverWorkItem?.cancel()
+        debounceWorkItem?.cancel()
+
+        if hovering {
+            // Mouse entered - always update visual state immediately
+            withAnimation(vm.animation) {
+                isHovering = true
+            }
+            return
+        }
+
+        // Mouse exited - always update visual state immediately
+        withAnimation(vm.animation) {
+            isHovering = false
+        }
+
+        // Apply stronger protection when switching to stats, especially with 4+ graphs
+        // Also protect during any size change animations
+        if isStatsTransitioning || (isSwitchingToStats && statsTabHasExpandedHeight()) || isViewTransitioning {
+            return // Skip closing during transitions, but allow visual updates
+        }
+
+        // Check if we should close after a delay
+        let hasPopovers = hasAnyActivePopovers()
+
+        if vm.notchState == .open && !hasPopovers && coordinator.currentView != .assistant {
+            let isStatsTab = coordinator.currentView == .stats
+            let hasExpandedHeight = isStatsTab && statsTabHasExpandedHeight()
+
+            // Much longer delays for stats tab, especially when it has expanded height
+            let delay: Double
+            if hasExpandedHeight {
+                delay = 2.0  // Very long for stats with 4+ graphs
+            } else if isStatsTab {
+                delay = 1.0  // Long for stats with 1-3 graphs
+            } else {
+                delay = 0.2  // Short for other tabs
+            }
+
+            let closeTask = DispatchWorkItem {
+                // Triple-check conditions including transition state
+                let stillNotHovering = !isHovering
+                let stillOpen = vm.notchState == .open
+                let stillNoPopovers = !hasAnyActivePopovers()
+                let notTransitioning = !isStatsTransitioning && !isSwitchingToStats
+                let notAssistant = coordinator.currentView != .assistant
+
+                if stillNotHovering && stillOpen && stillNoPopovers && notTransitioning && notAssistant {
+                    vm.close()
+                }
+            }
+
+            hoverWorkItem = closeTask
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: closeTask)
+        }
+    }
+
     // Helper function to check if any popovers are active
     private func hasAnyActivePopovers() -> Bool {
-     return vm.isBatteryPopoverActive || 
-         vm.isClipboardPopoverActive || 
-         vm.isColorPickerPopoverActive || 
-         vm.isStatsPopoverActive ||
-         vm.isTimerPopoverActive ||
-         vm.isMediaOutputPopoverActive ||
-         vm.isReminderPopoverActive
+        return vm.isBatteryPopoverActive ||
+               vm.isClipboardPopoverActive ||
+               vm.isColorPickerPopoverActive ||
+               vm.isStatsPopoverActive
     }
-    
+
     // Helper to prevent rapid haptic feedback
     private func triggerHapticIfAllowed() {
         let now = Date()
@@ -827,7 +947,7 @@ struct ContentView: View {
             lastHapticTime = now
         }
     }
-    
+
     // Helper to check if stats tab has 4+ graphs (needs expanded height)
     private func enabledStatsGraphCount() -> Int {
         var enabledCount = 0
@@ -844,22 +964,22 @@ struct ContentView: View {
         if count == 0 { return 0 }
         return count <= 3 ? 1 : 2
     }
-    
+
     // MARK: - Gesture Handling
-    
+
     private func handleDownGesture(translation: CGFloat, phase: NSEvent.Phase) {
         guard vm.notchState == .closed else { return }
-        
+
         withAnimation(.smooth) {
             gestureProgress = (translation / Defaults[.gestureSensitivity]) * 20
         }
-        
+
         if phase == .ended {
             withAnimation(.smooth) {
                 gestureProgress = .zero
             }
         }
-        
+
         if translation > Defaults[.gestureSensitivity] {
             if Defaults[.enableHaptics] {
                 triggerHapticIfAllowed()
@@ -870,26 +990,26 @@ struct ContentView: View {
             openNotch()
         }
     }
-    
+
     private func handleUpGesture(translation: CGFloat, phase: NSEvent.Phase) {
         if vm.notchState == .open && !vm.isHoveringCalendar {
             withAnimation(.smooth) {
                 gestureProgress = (translation / Defaults[.gestureSensitivity]) * -20
             }
-            
+
             if phase == .ended {
                 withAnimation(.smooth) {
                     gestureProgress = .zero
                 }
             }
-            
+
             if translation > Defaults[.gestureSensitivity] {
                 withAnimation(.smooth) {
                     gestureProgress = .zero
                     isHovering = false
                 }
                 vm.close()
-                
+
                 if Defaults[.enableHaptics] {
                     triggerHapticIfAllowed()
                 }

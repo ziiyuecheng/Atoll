@@ -19,10 +19,7 @@ struct DynamicIslandHeader: View {
     @ObservedObject var doNotDisturbManager = DoNotDisturbManager.shared
     @State private var showClipboardPopover = false
     @State private var showColorPickerPopover = false
-    @State private var showTimerPopover = false
-    @Default(.enableTimerFeature) var enableTimerFeature
-    @Default(.timerDisplayMode) var timerDisplayMode
-    
+
     var body: some View {
         HStack(spacing: 0) {
             if !Defaults[.enableMinimalisticUI] {
@@ -67,7 +64,7 @@ struct DynamicIslandHeader: View {
                         }
                         .buttonStyle(PlainButtonStyle())
                     }
-                    
+
                     if Defaults[.enableClipboardManager] && Defaults[.showClipboardIcon] {
                         Button(action: {
                             // Switch behavior based on display mode
@@ -94,7 +91,7 @@ struct DynamicIslandHeader: View {
                         }
                         .onChange(of: showClipboardPopover) { isActive in
                             vm.isClipboardPopoverActive = isActive
-                            
+
                             // If popover was closed, trigger a hover recheck
                             if !isActive {
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
@@ -108,7 +105,7 @@ struct DynamicIslandHeader: View {
                             }
                         }
                     }
-                    
+
                     // ColorPicker button
                     if Defaults[.enableColorPickerFeature] {
                         Button(action: {
@@ -135,7 +132,7 @@ struct DynamicIslandHeader: View {
                         }
                         .onChange(of: showColorPickerPopover) { isActive in
                             vm.isColorPickerPopoverActive = isActive
-                            
+
                             // If popover was closed, trigger a hover recheck
                             if !isActive {
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
@@ -191,7 +188,7 @@ struct DynamicIslandHeader: View {
                         }
                         .buttonStyle(PlainButtonStyle())
                     }
-                    
+
                     // Screen Recording Indicator
                     if Defaults[.enableScreenRecordingDetection] && Defaults[.showRecordingIndicator] && !shouldSuppressStatusIndicators {
                         RecordingIndicator()
