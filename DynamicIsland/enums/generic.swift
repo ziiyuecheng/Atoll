@@ -74,6 +74,7 @@ public enum NotchViews {
     case home
     case shelf
     case timer
+    case toggl
     case stats
     case colorPicker
     case notes
